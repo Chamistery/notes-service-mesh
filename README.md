@@ -1,130 +1,83 @@
-# notes
+# ДЗ 3. Service mesh и отправка заметок по почте
 
-Сервис заметок с интерфейсами HTTP/0.9, HTTP/1.1, HTTP/2, HTTP/3 и gRPC.
+Notes хранит заметки, а отдельный сервис Mailer отправляет выбранную заметку получателю из настроек. Команда запуска поднимает оба приложения, два sidecar-прокси nginx и тестовый почтовый сервер Mailpit. Письма по умолчанию попадают в локальный почтовый ящик.
 
-## Требования перед установкой
+## Что установить
 
-Обязательно только Go 1.26 или новее и `make`:
+Для запуска стенда нужен Docker с Docker Compose версии 2.20 или новее. При первой сборке Docker скачает образы и зависимости. Go, nginx, OpenSSL и Mailpit входят в состав образов.
 
-```sh
-brew install go            # macOS; на Linux — пакет golang или https://go.dev/dl
-go version                 # должно быть go1.26 или выше
-```
+- **macOS.** Установите и запустите Docker Desktop. Compose входит в комплект. [Установка Docker Desktop для Mac](https://docs.docker.com/desktop/setup/install/mac-install/)
+- **Windows.** Установите Docker Desktop с WSL 2 и включите интеграцию с вашим дистрибутивом. Команды ниже выполняйте в терминале WSL. [Установка Docker Desktop для Windows](https://docs.docker.com/desktop/setup/install/windows-install/) · [Настройка WSL](https://docs.docker.com/desktop/features/wsl/)
+- **Linux.** Установите и запустите Docker Engine. Вместе с ним установите плагины Buildx и Compose (в официальных пакетах для Ubuntu и Debian — `docker-buildx-plugin` и `docker-compose-plugin`). [Инструкции для дистрибутивов Linux](https://docs.docker.com/engine/install/)
 
-Зависимости Go (grpc, quic-go, x/net) скачиваются автоматически при первой сборке, нужен доступ в интернет.
+Перед запуском проверьте, что команда `docker version` выводит разделы `Client` и `Server`, а `docker compose version` показывает версию Compose.
 
-Для примеров из этого README дополнительно используются `curl` и `nc`, они есть в macOS из коробки.
-`protoc`, `grpcurl` и curl с HTTP/3 ставить не нужно: сгенерированный gRPC-код уже в репозитории, а для HTTP/3 и gRPC есть свои клиенты в `bin/`.
+Для примера с отправкой письма понадобятся `curl` и Python 3 на хосте. Для сквозного теста достаточно Python 3 со стандартной библиотекой и запущенного стенда.
 
-## Сборка и запуск
+## Запуск
 
-```sh
-cd ~/nets
-make build build-clients   # соберёт bin/notes, bin/h3client, bin/grpcclient
-make test                  # прогонит тесты всех протоколов
-make run                   # запустит сервис (или ./bin/notes)
-```
-
-Примеры ниже выполняются во втором терминале, пока сервис запущен.
-
-Порты по умолчанию (меняются флагами `-http09`, `-http11`, `-http2`, `-http3`, `-grpc`):
-
-| Протокол | Адрес |
-|----------|-------|
-| HTTP/0.9 | tcp `:8009` |
-| HTTP/1.1 | tcp `:8011` |
-| HTTP/2 (h2c) | tcp `:8020` |
-| HTTP/3 | udp `:8030` |
-| gRPC | tcp `:9090` |
-
-Данные хранятся в памяти. Остановка по `Ctrl+C`.
-
-## REST API (HTTP/0.9, 1.1, 2, 3)
-
-| Метод | Путь | Ответ |
-|-------|------|-------|
-| `GET` | `/notes` | список |
-| `POST` | `/notes` | 201, заголовки `ETag`, `Location` |
-| `GET` | `/notes/{id}` | 200 + `ETag`; с `If-None-Match` → 304 |
-| `PUT` / `PATCH` | `/notes/{id}` | 200 + новый `ETag`; `If-Match` не совпал → 412 |
-| `DELETE` | `/notes/{id}` | 204; `If-Match` не совпал → 412 |
-
-Тело: `{"title":"...","content":"..."}` или `<note><title>..</title><content>..</content></note>`.
-Формат ответа выбирается заголовком `Accept: application/json` или `Accept: application/xml`.
-
-### HTTP/0.9
+Выполните команду из корня репозитория.
 
 ```sh
-printf 'GET /notes\r\n' | nc 127.0.0.1 8009
-curl --http0.9 http://127.0.0.1:8009/notes
+docker compose up --build -d --wait
 ```
 
-### HTTP/1.1
+API доступен по адресу `https://localhost:8443`, почтовый ящик — по адресу `https://localhost:8025`. Оба порта опубликованы на loopback. Скопируйте корневой сертификат на хост и проверьте ответ API.
 
 ```sh
-curl -i --http1.1 -X POST http://127.0.0.1:8011/notes \
-  -H 'Content-Type: application/json' -d '{"title":"first","content":"hello"}'
-
-curl --http1.1 http://127.0.0.1:8011/notes -H 'Accept: application/xml'
-
-curl -i --http1.1 http://127.0.0.1:8011/notes/1 -H 'If-None-Match: "<etag>"'
-
-curl -i --http1.1 -X PUT http://127.0.0.1:8011/notes/1 \
-  -H 'Content-Type: application/json' -H 'If-Match: "<etag>"' \
-  -d '{"title":"second","content":"updated"}'
-
-curl -i --http1.1 -X DELETE http://127.0.0.1:8011/notes/1 -H 'If-Match: "<etag>"'
+mkdir -p bin
+docker compose cp mesh-init:/out/public/ca.crt bin/mesh-ca.crt
+curl --cacert bin/mesh-ca.crt https://localhost:8443/notes
 ```
 
-### HTTP/2
+## Создать заметку и отправить письмо
+
+Первая команда с `curl` создаёт заметку и сохраняет её ID. Вторая отправляет эту заметку, третья показывает письма в Mailpit.
 
 ```sh
-curl -i --http2-prior-knowledge http://127.0.0.1:8020/notes
-curl -i --http2-prior-knowledge -X POST http://127.0.0.1:8020/notes \
-  -H 'Content-Type: application/json' -d '{"title":"h2","content":"frames"}'
-curl -i --http2-prior-knowledge -X DELETE http://127.0.0.1:8020/notes/1 -H 'If-Match: *'
+API=https://localhost:8443
+CA=bin/mesh-ca.crt
+NOTE_ID=$(curl -fsS --cacert "$CA" "$API/notes" \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Покупки","content":"Купить чай"}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+curl -i --cacert "$CA" -X POST "$API/notes/$NOTE_ID/send"
+curl -fsS --cacert "$CA" https://localhost:8025/api/v1/messages
 ```
 
-### HTTP/3
+Mailer возвращает `204 No Content`, когда SMTP-сервер принял письмо. В Mailpit появится письмо на `student@example.test` с темой «Покупки» и текстом заметки. Для отсутствующей заметки ответ — `404`, для ошибки связи с Notes или SMTP — `502`. Повторный POST отправляет ещё одно письмо.
 
-Системный curl на macOS без HTTP/3, поэтому есть свой клиент с теми же флагами:
+## Как защищён трафик
+
+| Соединение | Защита |
+| --- | --- |
+| Клиент → nginx при Mailer | HTTPS. Этот прокси принимает запросы к API на порту 8443. |
+| nginx при Mailer → nginx при Notes | mTLS на порту 9443. Прокси Mailer проверяет CA и имя `notes-proxy`. Прокси Notes требует клиентский сертификат. |
+| Приложение ↔ собственный sidecar | HTTP через `127.0.0.1`. Каждая пара контейнеров делит сетевое пространство. Все слушающие порты приложения Notes привязаны к loopback его пары. |
+| Mailer → Mailpit | SMTP поверх TLS с начала соединения. Mailer проверяет CA и имя `smtp`. |
+| Клиент → веб-интерфейс и API Mailpit | HTTPS на порту 8025 с сертификатом от того же CA. |
+
+Запросы к `/notes` проходят через оба прокси в Notes. Запрос `POST /notes/{id}/send` попадает в Mailer. Он читает заметку через локальный порт своего sidecar и отправляет её по SMTP. TLS для API обслуживает nginx, поэтому исходный код Notes остался прежним.
+
+Одноразовый сервис `mesh-init` читает описание узлов и маршрутов, генерирует конфигурации nginx и выпускает сертификаты. Compose запускает прокси после успешного завершения генератора. Закрытый ключ CA хранится в отдельном Docker-томе, доступном только генератору. При обычном перезапуске сохраняется тот же CA. [Описание топологии](mesh/topology.json) · [Генератор](mesh/generate.py)
+
+## Настройки почты и портов
+
+Для смены получателя создайте файл `.env` рядом с `compose.yaml`, добавьте строку `MAIL_TO=reader@example.test` и снова выполните `docker compose up -d --wait`.
+
+| Переменная | По умолчанию | Назначение |
+| --- | --- | --- |
+| `MAIL_TO` / `MAIL_FROM` | `student@example.test` / `notes@example.test` | Получатель и отправитель |
+| `SMTP_ADDR` | `smtp:1025` | Адрес SMTP-сервера с implicit TLS. Для внешнего сервера обычно используется порт 465. |
+| `SMTP_CA_FILE` | `/tls/ca.crt` | Путь к CA внутри Mailer. Для сервера с публичным сертификатом задайте `SMTP_CA_FILE=` и Mailer использует системные корневые сертификаты. |
+| `SMTP_USERNAME` / `SMTP_PASSWORD` | пусто | Пара учётных данных для серверов с SMTP AUTH PLAIN |
+| `MESH_PORT` / `MAILPIT_PORT` | `8443` / `8025` | Порты на хосте для API и почтового ящика |
+
+## Проверка и остановка
 
 ```sh
-./bin/h3client https://127.0.0.1:8030/notes
-./bin/h3client -X POST -d '{"title":"h3","content":"udp"}' https://127.0.0.1:8030/notes
-./bin/h3client -X PUT -H 'If-Match: "<etag>"' -d '{"title":"h3","content":"v2"}' https://127.0.0.1:8030/notes/1
-./bin/h3client -X DELETE -H 'If-Match: *' https://127.0.0.1:8030/notes/1
+./scripts/test-mesh.py     # сквозной тест на запущенном стенде, требуется Python 3
+docker compose down       # остановить стенд, сохранив тома с сертификатами
 ```
 
-С curl из Homebrew: `curl -k --http3-only https://127.0.0.1:8030/notes`.
-
-## gRPC
-
-Схема в `api/proto/notes.proto`, reflection включён.
-
-```sh
-./bin/grpcclient create "title" "content"
-./bin/grpcclient list
-./bin/grpcclient get 1
-./bin/grpcclient update 1 '"<etag>"' "new title" "new content"
-./bin/grpcclient delete 1 '*'
-```
-
-Или через grpcurl:
-
-```sh
-grpcurl -plaintext -d '{"title":"g","content":"rpc"}' 127.0.0.1:9090 notes.v1.NotesService/CreateNote
-grpcurl -plaintext 127.0.0.1:9090 notes.v1.NotesService/ListNotes
-grpcurl -plaintext -d '{"id":"1","if_match":"*"}' 127.0.0.1:9090 notes.v1.NotesService/DeleteNote
-```
-
-Поле `if_match` в `UpdateNote` и `DeleteNote` работает как заголовок `If-Match`; несовпадение даёт `FAILED_PRECONDITION`.
-
-## Перегенерация protobuf
-
-Нужна только после правки `notes.proto`. Требует `protoc` (`brew install protobuf`):
-
-```sh
-make tools    # ставит protoc-gen-go и protoc-gen-go-grpc в $(go env GOPATH)/bin
-make proto
-```
+Сквозной тест проверяет HTTPS, обязательный клиентский сертификат на входе в Notes и доставку письма с кириллицей в Mailpit. После проверки он удаляет созданную заметку и письмо. Notes хранит данные в памяти, поэтому при остановке приложения заметки теряются. Для модульных и протокольных тестов на хосте установите Go 1.26.4 или новее и выполните `go test ./...`.

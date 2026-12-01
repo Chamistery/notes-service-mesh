@@ -1,0 +1,39 @@
+worker_processes 1;
+events {}
+
+http {
+    access_log /dev/stdout;
+    error_log /dev/stderr warn;
+    proxy_http_version 1.1;
+
+    # Docker DNS can return a new address when the destination is recreated.
+    resolver 127.0.0.11 valid=5s ipv6=off;
+    resolver_timeout 5s;
+    proxy_ssl_protocols TLSv1.2 TLSv1.3;
+    proxy_ssl_server_name on;
+    proxy_ssl_name @peer;
+    proxy_ssl_trusted_certificate /tls/ca.crt;
+    proxy_ssl_verify on;
+    proxy_ssl_certificate /tls/tls.crt;
+    proxy_ssl_certificate_key /tls/tls.key;
+
+    server {
+        listen @https_port ssl;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_certificate /tls/tls.crt;
+        ssl_certificate_key /tls/tls.key;
+
+@routes
+        set $peer @peer:@peer_port;
+        location / {
+            proxy_pass https://$peer;
+        }
+    }
+    server {
+        listen 127.0.0.1:@outbound_port;
+        set $peer @peer:@peer_port;
+        location / {
+            proxy_pass https://$peer;
+        }
+    }
+}

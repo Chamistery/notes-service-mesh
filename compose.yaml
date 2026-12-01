@@ -1,0 +1,103 @@
+name: notes-mesh
+
+x-proxy: &proxy
+  image: nginx:stable-alpine
+  command: ["nginx", "-c", "/tls/nginx.conf", "-g", "daemon off;"]
+
+x-probe: &probe
+  interval: 5s
+  timeout: 3s
+  retries: 12
+  start_period: 5s
+
+services:
+  mesh-init:
+    build: ./mesh
+    network_mode: none
+    volumes:
+      - authority:/authority
+      - notes-config:/out/notes
+      - mailer-config:/out/mailer
+      - smtp-config:/out/smtp
+      - public-ca:/out/public
+
+  notes-proxy:
+    <<: *proxy
+    depends_on:
+      mesh-init:
+        condition: service_completed_successfully
+    volumes:
+      - notes-config:/tls:ro
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8011/notes"]
+
+  notes:
+    build:
+      context: .
+      target: notes
+    network_mode: service:notes-proxy
+    command:
+      - -http09=127.0.0.1:8009
+      - -http11=127.0.0.1:8011
+      - -http2=127.0.0.1:8020
+      - -http3=127.0.0.1:8030
+      - -grpc=127.0.0.1:9090
+
+  mailer-proxy:
+    <<: *proxy
+    depends_on:
+      mesh-init:
+        condition: service_completed_successfully
+      notes-proxy:
+        condition: service_healthy
+    volumes:
+      - mailer-config:/tls:ro
+    ports:
+      - "127.0.0.1:${MESH_PORT:-8443}:8443"
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "curl", "-fsS", "--cacert", "/tls/ca.crt", "https://localhost:8443/healthz"]
+
+  mailer:
+    build:
+      context: .
+      target: mailer
+    network_mode: service:mailer-proxy
+    depends_on:
+      smtp:
+        condition: service_healthy
+    volumes:
+      - public-ca:/tls:ro
+    environment:
+      MAIL_TO: "${MAIL_TO:-student@example.test}"
+      MAIL_FROM: "${MAIL_FROM:-notes@example.test}"
+      SMTP_ADDR: "${SMTP_ADDR:-smtp:1025}"
+      SMTP_CA_FILE: "${SMTP_CA_FILE-/tls/ca.crt}"
+      SMTP_USERNAME: "${SMTP_USERNAME:-}"
+      SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
+
+  smtp:
+    image: axllent/mailpit:v1.27.0
+    depends_on:
+      mesh-init:
+        condition: service_completed_successfully
+    group_add: ["0"]
+    volumes:
+      - smtp-config:/tls:ro
+    environment:
+      MP_UI_TLS_CERT: /tls/tls.crt
+      MP_UI_TLS_KEY: /tls/tls.key
+      MP_SMTP_TLS_CERT: /tls/tls.crt
+      MP_SMTP_TLS_KEY: /tls/tls.key
+      MP_SMTP_REQUIRE_TLS: "true"
+      MP_DISABLE_VERSION_CHECK: "true"
+    ports:
+      - "127.0.0.1:${MAILPIT_PORT:-8025}:8025"
+
+volumes:
+  authority:
+  notes-config:
+  mailer-config:
+  smtp-config:
+  public-ca:

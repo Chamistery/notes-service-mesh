@@ -1,0 +1,19 @@
+{
+  "notes": {
+    "dns": "notes-proxy",
+    "app_port": 8011,
+    "mtls_port": 9443
+  },
+  "mailer": {
+    "dns": "mailer-proxy",
+    "localhost": true,
+    "app_port": 8080,
+    "https_port": 8443,
+    "local_routes": ["= /healthz", "~ ^/notes/[^/]+/send$"],
+    "outbound": {"service": "notes", "port": 18081}
+  },
+  "smtp": {
+    "dns": "smtp",
+    "localhost": true
+  }
+}
